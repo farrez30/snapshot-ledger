@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 /ledger/
 /run-*.json
+.coverage
+.mypy_cache/
+.ruff_cache/
