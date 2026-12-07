@@ -108,6 +108,7 @@ To check that the tests fail when the code is wrong, 26 hand-made mutations were
 src/snapshot_ledger/store.py     schema, ingest, as-of and current queries
 src/snapshot_ledger/analysis.py  quarterly totals, run manifests, diff
 src/snapshot_ledger/cli.py       argparse front end
+docs/index.html                  static page with the demo output
 examples/                        input files and demo.sh
 tests/
 ```
