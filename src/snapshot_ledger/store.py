@@ -1,15 +1,21 @@
 """Versioned, append-only store: SQLite for metadata and values, a folder for raw files."""
+
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
+import os
 import re
 import sqlite3
+import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any, cast
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS releases (
@@ -51,7 +57,18 @@ CREATE TRIGGER IF NOT EXISTS {_t}_no_delete BEFORE DELETE ON {_t}
 BEGIN SELECT RAISE(ABORT, '{_t} is append-only'); END;
 """
 
+_LIST_ALL = "SELECT * FROM releases WHERE (?1 IS NULL OR dataset=?1) ORDER BY dataset, period, version"
+_LIST_CURRENT = (
+    "SELECT * FROM current_releases WHERE (?1 IS NULL OR dataset=?1) ORDER BY dataset, period, version"
+)
 _PERIOD = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+# Dataset names become folder names, so they get a strict allowlist.
+_DATASET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Plain ASCII decimals only. Decimal() also takes "1_000", Arabic-Indic digits, "NaN" and "Infinity".
+_NUMBER = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$", re.ASCII)
+MAX_BYTES = 64 * 1024 * 1024  # one monthly file is read into memory whole
+MAX_REGION_LEN = 100
+MAX_EXPONENT = 30  # accepted magnitudes: 1e-30 .. 1e30, plus zero
 
 
 class LedgerError(Exception):
@@ -70,13 +87,27 @@ class Release:
     covers_to: str
     published_at: str
 
-    def key(self) -> dict:
-        return {"id": self.id, "dataset": self.dataset, "period": self.period,
-                "version": self.version, "sha256": self.sha256}
+    def key(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "dataset": self.dataset,
+            "period": self.period,
+            "version": self.version,
+            "sha256": self.sha256,
+        }
+
+
+def check_dataset(name: str) -> str:
+    if not _DATASET.fullmatch(name):
+        raise LedgerError(
+            f"bad dataset name {name!r}: use 1-64 letters, digits, '.', '_' or '-', "
+            "starting with a letter or digit"
+        )
+    return name
 
 
 def check_period(p: str) -> str:
-    if not _PERIOD.match(p):
+    if not _PERIOD.fullmatch(p):
         raise LedgerError(f"bad period {p!r}, expected YYYY-MM")
     return p
 
@@ -118,94 +149,152 @@ def _parse_csv(data: bytes, periods: list[str]) -> dict[str, dict[str, Decimal |
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise LedgerError(f"file is not valid UTF-8: {e}") from None
-    reader = csv.DictReader(io.StringIO(text))
+    out: dict[str, dict[str, Decimal | None]] = {p: {} for p in periods}
+    try:
+        _fill(csv.DictReader(io.StringIO(text)), out)
+    except csv.Error as e:
+        raise LedgerError(f"unreadable CSV: {e}") from None
+    return out
+
+
+def _fill(reader: csv.DictReader[str], out: dict[str, dict[str, Decimal | None]]) -> None:
     if set(reader.fieldnames or []) < {"period", "region", "value"}:
         raise LedgerError("header must contain period, region, value")
-    out: dict[str, dict[str, Decimal | None]] = {p: {} for p in periods}
     for n, row in enumerate(reader, start=2):
         if None in row or None in row.values():
             raise LedgerError(f"line {n}: wrong number of columns")
-        period, region, raw = row["period"].strip(), row["region"].strip(), row["value"].strip()
+        period, raw = row["period"].strip(), row["value"].strip()
+        region = unicodedata.normalize("NFC", row["region"].strip())
         if period not in out:
             raise LedgerError(f"line {n}: period {period!r} is outside the declared coverage")
         if not region:
             raise LedgerError(f"line {n}: empty region")
+        if len(region) > MAX_REGION_LEN or not region.isprintable():
+            raise LedgerError(f"line {n}: region label is too long or has control or invisible characters")
         if region in out[period]:
             raise LedgerError(f"line {n}: duplicate {region!r} in {period}")
         if raw == "":
             out[period][region] = None
             continue
+        if not _NUMBER.fullmatch(raw):
+            raise LedgerError(f"line {n}: {raw!r} is not a plain decimal number")
         try:
             value = Decimal(raw)
         except InvalidOperation:
             raise LedgerError(f"line {n}: {raw!r} is not a number") from None
-        if not value.is_finite():
-            raise LedgerError(f"line {n}: {raw!r} is not a finite number")
+        if value == 0:
+            value = Decimal(0)
+        elif not -MAX_EXPONENT <= value.adjusted() <= MAX_EXPONENT:
+            raise LedgerError(f"line {n}: {raw!r} is outside 1e-{MAX_EXPONENT}..1e{MAX_EXPONENT}")
         out[period][region] = value
-    return out
 
 
 class Store:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         (self.root / "raw").mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.root / "ledger.db")
+        # isolation_level=None: transactions are explicit (see _write_txn), never implicit.
+        self.db = sqlite3.connect(self.root / "ledger.db", timeout=30, isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
 
     def close(self) -> None:
         self.db.close()
 
+    @contextlib.contextmanager
+    def _write_txn(self) -> Iterator[None]:
+        """One writer at a time. BEGIN IMMEDIATE takes the write lock up front, so the
+        'does this file exist' check and the version numbers cannot go stale mid-ingest."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def _write_raw(self, path: Path, data: bytes, digest: str) -> None:
+        """Keep the raw file under its hash. An existing file is trusted only if it matches."""
+        if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     # ---- writing -------------------------------------------------------
 
-    def ingest(self, path: str | Path, dataset: str, covers: str,
-               expect: tuple[str, ...] = (), published_at: str | None = None) -> list[Release]:
+    def ingest(
+        self,
+        path: str | Path,
+        dataset: str,
+        covers: str,
+        expect: tuple[str, ...] = (),
+        published_at: str | None = None,
+    ) -> list[Release]:
         """Record one file as one release per period it covers.
 
         Returns the new releases, or [] when this exact file was already ingested.
         """
-        data = Path(path).read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if self.db.execute("SELECT 1 FROM releases WHERE dataset=? AND sha256=?",
-                           (dataset, digest)).fetchone():
-            return []
+        check_dataset(dataset)
         periods = parse_covers(covers)
-        parsed = _parse_csv(data, periods)  # validate everything before touching disk
         stamp = utc_stamp(published_at)
-
+        path = Path(path)
+        if path.stat().st_size > MAX_BYTES:
+            raise LedgerError(f"{path.name} is larger than {MAX_BYTES} bytes")
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        parsed = _parse_csv(data, periods)  # validate everything before taking the lock
         raw = self.root / "raw" / dataset / f"{digest}.csv"
-        raw.parent.mkdir(parents=True, exist_ok=True)
-        if not raw.exists():
-            raw.write_bytes(data)
-        raw_rel = raw.relative_to(self.root).as_posix()
-
-        universe = set(expect) | {r for p in parsed.values() for r in p}
-        universe |= {r["region"] for r in self.db.execute(
-            "SELECT DISTINCT c.region FROM coverage c JOIN releases r ON r.id=c.release_id "
-            "WHERE r.dataset=?", (dataset,))}
 
         created = []
-        with self.db:
+        with self._write_txn():
+            if self.db.execute(
+                "SELECT 1 FROM releases WHERE dataset=? AND sha256=?", (dataset, digest)
+            ).fetchone():
+                return []
+            universe = set(expect) | {r for p in parsed.values() for r in p}
+            universe |= {
+                r["region"]
+                for r in self.db.execute(
+                    "SELECT DISTINCT c.region FROM coverage c JOIN releases r ON r.id=c.release_id "
+                    "WHERE r.dataset=?",
+                    (dataset,),
+                )
+            }
+            raw_rel = raw.relative_to(self.root).as_posix()
             for period in periods:
-                version = (self.db.execute(
-                    "SELECT COALESCE(MAX(version),0) FROM releases WHERE dataset=? AND period=?",
-                    (dataset, period)).fetchone()[0]) + 1
+                version = (
+                    (
+                        self.db.execute(
+                            "SELECT COALESCE(MAX(version),0) FROM releases WHERE dataset=? AND period=?",
+                            (dataset, period),
+                        ).fetchone()[0]
+                    )
+                    + 1
+                )
                 cur = self.db.execute(
                     "INSERT INTO releases(dataset,period,version,sha256,raw_path,covers_from,"
                     "covers_to,published_at) VALUES (?,?,?,?,?,?,?,?)",
-                    (dataset, period, version, digest, raw_rel, periods[0], periods[-1], stamp))
-                rid = cur.lastrowid
+                    (dataset, period, version, digest, raw_rel, periods[0], periods[-1], stamp),
+                )
+                rid = cast(int, cur.lastrowid)
                 rows = parsed[period]
                 for region in sorted(universe):
                     value = rows.get(region)
                     if value is None:
                         self.db.execute("INSERT INTO coverage VALUES (?,?,'missing')", (rid, region))
                     else:
-                        self.db.execute("INSERT INTO observations VALUES (?,?,?)",
-                                        (rid, region, str(value)))
+                        self.db.execute("INSERT INTO observations VALUES (?,?,?)", (rid, region, str(value)))
                         self.db.execute("INSERT INTO coverage VALUES (?,?,'present')", (rid, region))
-                created.append(self.release(rid))
-        return created
+                created.append(rid)
+            # Last step before COMMIT: if the raw file cannot be written, nothing is recorded.
+            self._write_raw(raw, data, digest)
+        return [self.release(r) for r in created]
 
     # ---- reading -------------------------------------------------------
 
@@ -216,18 +305,15 @@ class Store:
         return Release(**dict(row))
 
     def find(self, dataset: str, period: str, version: int) -> Release:
-        row = self.db.execute("SELECT * FROM releases WHERE dataset=? AND period=? AND version=?",
-                              (dataset, period, version)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM releases WHERE dataset=? AND period=? AND version=?", (dataset, period, version)
+        ).fetchone()
         if row is None:
             raise LedgerError(f"no release {dataset} {period} v{version}")
         return Release(**dict(row))
 
     def releases(self, dataset: str | None = None, current: bool = False) -> list[Release]:
-        table = "current_releases" if current else "releases"
-        sql, args = f"SELECT * FROM {table}", ()
-        if dataset:
-            sql, args = sql + " WHERE dataset=?", (dataset,)
-        rows = self.db.execute(sql + " ORDER BY dataset, period, version", args)
+        rows = self.db.execute(_LIST_CURRENT if current else _LIST_ALL, (dataset,))
         return [Release(**dict(r)) for r in rows]
 
     def as_of(self, dataset: str, when: str) -> list[Release]:
@@ -236,7 +322,9 @@ class Store:
         rows = self.db.execute(
             "SELECT * FROM releases r WHERE dataset=? AND published_at<=? AND version="
             "(SELECT MAX(version) FROM releases WHERE dataset=r.dataset AND period=r.period "
-            " AND published_at<=?) ORDER BY period", (dataset, stamp, stamp))
+            " AND published_at<=?) ORDER BY period",
+            (dataset, stamp, stamp),
+        )
         return [Release(**dict(r)) for r in rows]
 
     def values(self, rid: int) -> dict[str, Decimal]:
@@ -244,13 +332,16 @@ class Store:
         return {r["region"]: Decimal(r["value"]) for r in rows}
 
     def missing(self, rid: int) -> list[str]:
-        rows = self.db.execute("SELECT region FROM coverage WHERE release_id=? AND status='missing' "
-                               "ORDER BY region", (rid,))
+        rows = self.db.execute(
+            "SELECT region FROM coverage WHERE release_id=? AND status='missing' ORDER BY region", (rid,)
+        )
         return [r["region"] for r in rows]
 
     def verify(self, rel: Release) -> None:
         """Re-hash the raw file; a mismatch means it was changed after ingest."""
-        path = self.root / rel.raw_path
+        path = (self.root / rel.raw_path).resolve()
+        if not path.is_relative_to(self.root.resolve()):
+            raise LedgerError(f"raw path of release {rel.id} points outside the store")
         if not path.exists():
             raise LedgerError(f"raw file for release {rel.id} is gone: {rel.raw_path}")
         if hashlib.sha256(path.read_bytes()).hexdigest() != rel.sha256:

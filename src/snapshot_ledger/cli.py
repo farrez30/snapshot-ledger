@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import analysis
 from .store import LedgerError, Store
@@ -12,10 +14,12 @@ from .store import LedgerError, Store
 def _table(rows: list[list[str]], head: list[str]) -> str:
     cells = [head] + rows
     widths = [max(len(str(r[i])) for r in cells) for i in range(len(head))]
-    return "\n".join("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in cells)
+    return "\n".join(
+        "  ".join(str(c).ljust(w) for c, w in zip(r, widths, strict=True)).rstrip() for r in cells
+    )
 
 
-def _print_totals(result: dict) -> None:
+def _print_totals(result: dict[str, Any]) -> None:
     rows = [[g, v["total"], str(v["months_present"])] for g, v in result["regions"].items()]
     print(f"{result['quarter']}\n" + _table(rows, ["region", "total", "months"]))
     for m in result["missing"]:
@@ -37,9 +41,9 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--expect", default="", help="comma-separated regions that must be present")
     i.add_argument("--at", help="publication time, ISO 8601 (default: now)")
 
-    l = sub.add_parser("list", help="list releases")
-    l.add_argument("--dataset")
-    l.add_argument("--current", action="store_true", help="only the latest version per period")
+    ls = sub.add_parser("list", help="list releases")
+    ls.add_argument("--dataset")
+    ls.add_argument("--current", action="store_true", help="only the latest version per period")
 
     d = sub.add_parser("diff", help="compare two versions of one period")
     d.add_argument("--dataset", required=True)
@@ -63,12 +67,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return _run(args)
-    except (LedgerError, FileNotFoundError) as e:
+    except (LedgerError, OSError, sqlite3.Error) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
 
-def _run(args) -> int:
+def _run(args: argparse.Namespace) -> int:
     store = Store(args.store)
     try:
         if args.cmd == "ingest":
@@ -78,20 +82,35 @@ def _run(args) -> int:
                 print("already ingested, nothing to do")
             for r in made:
                 miss = store.missing(r.id)
-                print(f"{r.dataset} {r.period} v{r.version} sha256:{r.sha256[:12]}"
-                      + (f"  missing: {', '.join(miss)}" if miss else ""))
+                print(
+                    f"{r.dataset} {r.period} v{r.version} sha256:{r.sha256[:12]}"
+                    + (f"  missing: {', '.join(miss)}" if miss else "")
+                )
         elif args.cmd == "list":
-            rows = [[str(r.id), r.dataset, r.period, f"v{r.version}", r.sha256[:12], r.published_at]
-                    for r in store.releases(args.dataset, args.current)]
+            rows = [
+                [str(r.id), r.dataset, r.period, f"v{r.version}", r.sha256[:12], r.published_at]
+                for r in store.releases(args.dataset, args.current)
+            ]
             print(_table(rows, ["id", "dataset", "period", "ver", "sha256", "published"]))
         elif args.cmd == "diff":
-            res = analysis.diff_versions(store, args.dataset, args.period,
-                                         args.v_from, args.v_to, args.warn_pct)
-            print(f"{res['dataset']} {res['period']}  v{res['from']} -> v{res['to']}  "
-                  f"total {res['total_from']} -> {res['total_to']}")
-            rows = [[c["region"], c["kind"], c["old"] or "-", c["new"] or "-",
-                     "-" if c.get("pct") is None else f"{c['pct']:+.2f}%",
-                     "WARN" if c["warn"] else ""] for c in res["changes"]]
+            res = analysis.diff_versions(
+                store, args.dataset, args.period, args.v_from, args.v_to, args.warn_pct
+            )
+            print(
+                f"{res['dataset']} {res['period']}  v{res['from']} -> v{res['to']}  "
+                f"total {res['total_from']} -> {res['total_to']}"
+            )
+            rows = [
+                [
+                    c["region"],
+                    c["kind"],
+                    c["old"] or "-",
+                    c["new"] or "-",
+                    "-" if c.get("pct") is None else f"{c['pct']:+.2f}%",
+                    "WARN" if c["warn"] else "",
+                ]
+                for c in res["changes"]
+            ]
             print(_table(rows, ["region", "change", "old", "new", "pct", ""]) if rows else "no changes")
             print(f"{res['warnings']} warning(s) at threshold {res['warn_pct']}%")
             return 1 if args.fail_on_warn and res["warnings"] else 0
@@ -105,8 +124,9 @@ def _run(args) -> int:
                 result = analysis.quarterly_totals(store, rels, args.quarter)
                 if args.manifest_out:
                     manifest = analysis.run_manifest(args.dataset, args.quarter, rels, args.as_of)
-                    Path(args.manifest_out).write_text(json.dumps(manifest, indent=2) + "\n",
-                                                       encoding="utf-8")
+                    Path(args.manifest_out).write_text(
+                        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+                    )
             print(json.dumps(result, indent=2)) if args.json else _print_totals(result)
     finally:
         store.close()

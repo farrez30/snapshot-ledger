@@ -12,7 +12,8 @@ license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "pytest-cov"]
+dev = ["pytest", "pytest-cov", "ruff", "mypy", "bandit"]
 
 [project.scripts]
 snapshot-ledger = "snapshot_ledger.cli:main"
@@ -23,3 +24,26 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S311", "S603", "E501"]
+"scripts/*" = ["E501", "S603"]
+
+[tool.mypy]
+strict = true
+files = ["src"]
+
+[tool.coverage.run]
+source = ["snapshot_ledger"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true

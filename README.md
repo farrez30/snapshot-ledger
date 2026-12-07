@@ -80,7 +80,7 @@ Parquet and an orchestrator such as Dagster would be the wrong size. There is on
 At real scale this would change:
 
 - Raw and parsed data would live in object storage, partitioned by dataset and period, with Parquet for the parsed side.
-- The release catalogue would need concurrent writers. SQLite allows one at a time.
+- The release catalogue would need many concurrent writers. SQLite serialises writers with a lock, which is fine on one machine and not across many.
 - A table format that already has snapshots and time travel (Iceberg or Delta, which I have read about but not run) would replace some of this code.
 - Ingest would be scheduled and monitored by something other than a person at a terminal.
 
@@ -90,7 +90,12 @@ At real scale this would change:
 - Idempotency is by file bytes. The same numbers saved with a different row order become a new version, and `diff` will show no changes.
 - Publication times are trusted input. Nothing here signs them.
 - The triggers stop mistakes through the API. Someone with write access to `ledger.db` can drop them. The checksum check on raw files catches edits to the files, not to the database.
-- One value per region per month, as decimals. No units, no geometry, no CRS.
+- One value per region per month, as decimals between 1e-30 and 1e30. No units, no geometry, no CRS.
+- A file is read into memory whole and limited to 64 MiB. Region labels are limited to 100 characters.
+- Region names are compared exactly after Unicode normalisation, so `North` and `north` are different regions.
+- Negative values are accepted. The code does not know what a region's figures mean.
+
+Input handling and what is not defended against are in [SECURITY.md](SECURITY.md).
 
 ## What this is not
 
@@ -98,9 +103,21 @@ It is not a geospatial pipeline, and I have not worked with Earth observation da
 
 ## Tests
 
-`pytest` runs 66 tests. They cover boundaries (a release published exactly at the as-of time, a change of exactly the warning threshold, December into January), republishing twice, files spanning two months, empty periods, missing versus zero, duplicate and corrupt input, idempotent re-ingest, tampered raw files and manifests, and the CLI end to end.
+`pytest` runs 200 tests with 99% branch coverage (CI fails under 95%).
 
-To check that the tests fail when the code is wrong, 26 hand-made mutations were applied one at a time (for example comparing `<` instead of `<=` in the as-of query, parsing through `float`, dropping the manifest checksum check, storing missing as zero). All 26 were caught. The first run caught 25, and the survivor was a redundant filter that was removed.
+| Area | What is checked |
+|---|---|
+| Model | versions only grow, republish twice, idempotent re-ingest, files spanning two months, empty periods, missing versus zero, current and as-of views |
+| Boundaries | a release published exactly at the as-of time, a change of exactly the warning threshold, December into January, 64-character dataset names, 1e30 |
+| Hostile input | dataset names like `../x`, numbers like `1_000`, `NaN` and non-ASCII digits, control characters in region labels, oversized fields and files, malformed manifests |
+| Integrity | edited or missing raw files, a manifest that names the wrong release, dataset or quarter, a half-written raw file left by a crash, a failed write rolling back |
+| Concurrency | six writers on one store get distinct versions, and the same file ingested six times at once makes one release |
+| Random histories | 25 seeded sequences of republishes. Every earlier run replays to the same numbers and hash, and the store invariants hold |
+| CLI | exit codes, no traceback for a bad store, database or manifest |
+
+`scripts/mutation_check.py` checks the tests themselves. It breaks the code in 46 ways, one at a time (`<` for `<=` in the as-of query, parsing through `float`, dropping the manifest checksum check, storing missing as zero, accepting `../` in a dataset name), and fails if any run still passes. All 46 are caught. It takes about 12 minutes.
+
+CI also runs ruff, `mypy --strict`, bandit and pip-audit. The package has no runtime dependencies, so the audit covers the dev tools only.
 
 ## Layout
 
@@ -110,5 +127,6 @@ src/snapshot_ledger/analysis.py  quarterly totals, run manifests, diff
 src/snapshot_ledger/cli.py       argparse front end
 docs/index.html                  static page with the demo output
 examples/                        input files and demo.sh
+scripts/mutation_check.py        breaks the code on purpose to test the tests
 tests/
 ```

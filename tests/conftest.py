@@ -13,11 +13,12 @@ def store(tmp_path):
 @pytest.fixture
 def write(tmp_path):
     """write(name, [(period, region, value), ...]) -> path of a CSV file."""
+
     def _write(name, rows, header="period,region,value"):
         path = tmp_path / name
-        path.write_text("\n".join([header] + [",".join(map(str, r)) for r in rows]) + "\n",
-                        encoding="utf-8")
+        path.write_text("\n".join([header] + [",".join(map(str, r)) for r in rows]) + "\n", encoding="utf-8")
         return path
+
     return _write
 
 

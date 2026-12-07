@@ -3,8 +3,8 @@ import sqlite3
 from decimal import Decimal
 
 import pytest
-
 from conftest import JAN
+
 from snapshot_ledger.store import LedgerError, month_range, parse_covers, utc_stamp
 
 
@@ -18,12 +18,23 @@ def test_first_ingest_records_key_and_keeps_raw_file_verbatim(store, write):
 
 def test_republish_adds_versions_and_never_touches_old_ones(store, write):
     store.ingest(write("v1.csv", JAN), "d", "2026-01")
-    store.ingest(write("v2.csv", [("2026-01", "a", "11"), ("2026-01", "b", "20"), ("2026-01", "c", "30")]), "d", "2026-01")
-    store.ingest(write("v3.csv", [("2026-01", "a", "12"), ("2026-01", "b", "20"), ("2026-01", "c", "30")]), "d", "2026-01")
+    store.ingest(
+        write("v2.csv", [("2026-01", "a", "11"), ("2026-01", "b", "20"), ("2026-01", "c", "30")]),
+        "d",
+        "2026-01",
+    )
+    store.ingest(
+        write("v3.csv", [("2026-01", "a", "12"), ("2026-01", "b", "20"), ("2026-01", "c", "30")]),
+        "d",
+        "2026-01",
+    )
     versions = [r.version for r in store.releases("d")]
     assert versions == [1, 2, 3]
-    assert [store.values(store.find("d", "2026-01", v).id)["a"] for v in (1, 2, 3)] == \
-        [Decimal(10), Decimal(11), Decimal(12)]
+    assert [store.values(store.find("d", "2026-01", v).id)["a"] for v in (1, 2, 3)] == [
+        Decimal(10),
+        Decimal(11),
+        Decimal(12),
+    ]
     assert [r.version for r in store.releases("d", current=True)] == [3]
 
 
@@ -50,8 +61,10 @@ def test_two_month_file_splits_by_period_and_versions_move_independently(store, 
     assert {(r.covers_from, r.covers_to) for r in first} == {("2026-01", "2026-02")}
     (feb2,) = store.ingest(write("feb.csv", [("2026-02", "a", "3")]), "d", "2026-02")
     assert feb2.version == 2
-    assert [(r.period, r.version) for r in store.releases("d", current=True)] == \
-        [("2026-01", 1), ("2026-02", 2)]
+    assert [(r.period, r.version) for r in store.releases("d", current=True)] == [
+        ("2026-01", 1),
+        ("2026-02", 2),
+    ]
 
 
 def test_region_absent_from_file_is_missing_not_zero(store, write):
@@ -74,8 +87,11 @@ def test_expect_marks_regions_missing_on_the_first_release(store, write):
 
 def test_empty_period_inside_declared_range_still_gets_a_release(store, write):
     store.ingest(write("jan.csv", JAN), "d", "2026-01")
-    rels = store.ingest(write("jf.csv", [("2026-01", "a", "5"), ("2026-01", "b", "5"), ("2026-01", "c", "5")]),
-                        "d", "2026-01..2026-02")
+    rels = store.ingest(
+        write("jf.csv", [("2026-01", "a", "5"), ("2026-01", "b", "5"), ("2026-01", "c", "5")]),
+        "d",
+        "2026-01..2026-02",
+    )
     feb = rels[1]
     assert (feb.period, store.values(feb.id)) == ("2026-02", {})
     assert store.missing(feb.id) == ["a", "b", "c"]
@@ -86,17 +102,20 @@ def test_empty_file_with_nothing_known_makes_an_empty_release(store, write):
     assert store.values(rel.id) == {} and store.missing(rel.id) == []
 
 
-@pytest.mark.parametrize("rows, header, msg", [
-    ([("2026-01", "a", "abc")], "period,region,value", "not a number"),
-    ([("2026-01", "a", "NaN")], "period,region,value", "finite"),
-    ([("2026-01", "a", "Infinity")], "period,region,value", "finite"),
-    ([("2026-01", "a", "1"), ("2026-01", "a", "2")], "period,region,value", "duplicate"),
-    ([("2026-02", "a", "1")], "period,region,value", "outside the declared coverage"),
-    ([("2026-01", "", "1")], "period,region,value", "empty region"),
-    ([("2026-01", "a", "1")], "period,region", "header"),
-    ([("2026-01", "a", "1", "extra")], "period,region,value", "columns"),
-    ([("2026-01", "a")], "period,region,value", "columns"),
-])
+@pytest.mark.parametrize(
+    "rows, header, msg",
+    [
+        ([("2026-01", "a", "abc")], "period,region,value", "plain decimal"),
+        ([("2026-01", "a", "NaN")], "period,region,value", "plain decimal"),
+        ([("2026-01", "a", "Infinity")], "period,region,value", "plain decimal"),
+        ([("2026-01", "a", "1"), ("2026-01", "a", "2")], "period,region,value", "duplicate"),
+        ([("2026-02", "a", "1")], "period,region,value", "outside the declared coverage"),
+        ([("2026-01", "", "1")], "period,region,value", "empty region"),
+        ([("2026-01", "a", "1")], "period,region", "header"),
+        ([("2026-01", "a", "1", "extra")], "period,region,value", "columns"),
+        ([("2026-01", "a")], "period,region,value", "columns"),
+    ],
+)
 def test_corrupt_files_are_rejected_and_leave_nothing_behind(store, write, rows, header, msg):
     with pytest.raises(LedgerError, match=msg):
         store.ingest(write("bad.csv", rows, header), "d", "2026-01")
@@ -118,7 +137,20 @@ def test_a_failed_republish_does_not_disturb_existing_versions(store, write):
     assert [r.version for r in store.releases("d")] == [1]
 
 
-@pytest.mark.parametrize("text", ["2026-13", "2026-1", "26-01", "2026-02..2026-01", "", "2026-01..x"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026-13",
+        "2026-1",
+        "26-01",
+        "2026-02..2026-01",
+        "",
+        "2026-01..x",
+        "2026-01\n",
+        "2026-01..2026-02\n",
+        " 2026-01",
+    ],
+)
 def test_bad_coverage_declarations(text):
     with pytest.raises(LedgerError):
         parse_covers(text)
@@ -131,20 +163,32 @@ def test_month_range_crosses_a_year_boundary():
 
 def test_released_rows_cannot_be_updated_or_deleted(store, write):
     store.ingest(write("jan.csv", JAN), "d", "2026-01")
-    for sql in ("UPDATE observations SET value='999'", "DELETE FROM observations",
-                "UPDATE releases SET version=9", "DELETE FROM releases",
-                "UPDATE coverage SET status='missing'", "DELETE FROM coverage"):
+    for sql in (
+        "UPDATE observations SET value='999'",
+        "DELETE FROM observations",
+        "UPDATE releases SET version=9",
+        "DELETE FROM releases",
+        "UPDATE coverage SET status='missing'",
+        "DELETE FROM coverage",
+    ):
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
             store.db.execute(sql)
 
 
 def test_as_of_boundaries(store, write):
     store.ingest(write("v1.csv", JAN), "d", "2026-01", published_at="2026-02-01T10:00:00Z")
-    store.ingest(write("v2.csv", [("2026-01", "a", "99"), ("2026-01", "b", "20"), ("2026-01", "c", "30")]),
-                 "d", "2026-01", published_at="2026-03-01T10:00:00Z")
-    pick = lambda ts: [r.version for r in store.as_of("d", ts)]
+    store.ingest(
+        write("v2.csv", [("2026-01", "a", "99"), ("2026-01", "b", "20"), ("2026-01", "c", "30")]),
+        "d",
+        "2026-01",
+        published_at="2026-03-01T10:00:00Z",
+    )
+
+    def pick(ts):
+        return [r.version for r in store.as_of("d", ts)]
+
     assert pick("2026-02-01T09:59:59Z") == []
-    assert pick("2026-02-01T10:00:00Z") == [1]       # inclusive
+    assert pick("2026-02-01T10:00:00Z") == [1]  # inclusive
     assert pick("2026-02-28T00:00:00Z") == [1]
     assert pick("2026-03-01T09:59:59Z") == [1]
     assert pick("2026-03-01T10:00:00Z") == [2]
