@@ -4,6 +4,8 @@ A small Python library and CLI for datasets that get published every month and s
 
 It uses only the standard library and SQLite. Tests need pytest.
 
+A one-page walkthrough with a diagram of the release flow and the two Q1 runs side by side: https://farrez30.github.io/snapshot-ledger/
+
 ## Run it
 
 ```sh
