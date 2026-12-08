@@ -30,6 +30,8 @@
   .gap { color: var(--ink-3); margin: 12px 0 0; font: 400 12px/1.5 var(--mono); }
   .warn { color: var(--accent); }
   .hash { word-break: break-all; }
+  .flow svg { display: block; width: 100%; height: auto; min-width: 560px; }
+  .flow { overflow-x: auto; }
   code { font: 400 13px/1.5 var(--mono); }
   pre { margin: 0; overflow-x: auto; font: 400 13px/1.6 var(--mono); color: var(--ink); }
   a { color: var(--ink); text-underline-offset: 3px; }
@@ -41,6 +43,61 @@
 <main>
   <h1>January was republished. The Q1 run did not move.</h1>
   <p>The same quarterly total, run twice on the same store. The left run reads the releases that were current when it was made, through its manifest. The right run reads whatever is current now.</p>
+
+  <h2>How a file becomes a release</h2>
+  <div class="panel flow">
+    <svg viewBox="0 0 880 340" role="img" aria-labelledby="flow-t flow-d" focusable="false">
+      <title id="flow-t">Release flow</title>
+      <desc id="flow-d">A CSV file is checked and recorded as an immutable release row, with the file stored by hash. The current view, the run manifest, the as-of query and the diff all read from the release rows. A replay reads the releases named in a manifest.</desc>
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#85827a"/></marker>
+        <marker id="ahx" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9a4a1f"/></marker>
+      </defs>
+      <g fill="#fbfaf7" stroke="rgba(29,29,27,.28)" stroke-width="1.2">
+        <rect x="10" y="40" width="150" height="64" rx="8"/>
+        <rect x="220" y="40" width="170" height="64" rx="8"/>
+        <rect x="450" y="24" width="210" height="96" rx="8" stroke="#9a4a1f" stroke-width="1.6"/>
+        <rect x="720" y="40" width="150" height="64" rx="8"/>
+        <rect x="10" y="226" width="190" height="64" rx="8"/>
+        <rect x="270" y="226" width="170" height="64" rx="8"/>
+        <rect x="510" y="226" width="160" height="64" rx="8"/>
+        <rect x="720" y="226" width="150" height="64" rx="8"/>
+      </g>
+      <g font-family="ui-sans-serif, system-ui, 'Segoe UI', Roboto, sans-serif" font-size="14" fill="#1d1d1b">
+        <text x="85" y="68" text-anchor="middle">CSV file</text>
+        <text x="305" y="68" text-anchor="middle">Checks</text>
+        <text x="555" y="50" text-anchor="middle">Release row</text>
+        <text x="795" y="68" text-anchor="middle">Current view</text>
+        <text x="105" y="254" text-anchor="middle">Run manifest</text>
+        <text x="355" y="254" text-anchor="middle">Replay</text>
+        <text x="590" y="254" text-anchor="middle">As-of query</text>
+        <text x="795" y="254" text-anchor="middle">Diff v1 v2</text>
+      </g>
+      <g font-family="ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#55534d">
+        <text x="85" y="88" text-anchor="middle">kept byte for byte</text>
+        <text x="305" y="88" text-anchor="middle">name, period, numbers</text>
+        <text x="555" y="72" text-anchor="middle">dataset, period, version</text>
+        <text x="555" y="90" text-anchor="middle">sha256, published_at</text>
+        <text x="555" y="108" text-anchor="middle">never updated or deleted</text>
+        <text x="795" y="88" text-anchor="middle">latest version each</text>
+        <text x="105" y="272" text-anchor="middle">release ids + checksums</text>
+        <text x="355" y="272" text-anchor="middle">same numbers as then</text>
+        <text x="590" y="272" text-anchor="middle">published_at &lt;= t</text>
+        <text x="795" y="272" text-anchor="middle">flag big moves</text>
+      </g>
+      <g stroke="#85827a" stroke-width="1.4" fill="none" marker-end="url(#ah)">
+        <path d="M160 72H218"/>
+        <path d="M390 72H448"/>
+        <path d="M660 72H718"/>
+        <path d="M200 258H268"/>
+        <path d="M590 120V224"/>
+        <path d="M590 160H795V224"/>
+      </g>
+      <path d="M520 120V160H105V224" stroke="#9a4a1f" stroke-width="1.4" fill="none" marker-end="url(#ahx)" stroke-dasharray="5 4"/>
+      <text x="125" y="150" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#9a4a1f">a run records which releases it read</text>
+      <text x="10" y="322" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#55534d">A republish adds a row. The old row and its bytes stay, so a manifest keeps pointing at the same data.</text>
+    </svg>
+  </div>
 
   <div class="runs">
     <section class="panel" aria-labelledby="r1">
